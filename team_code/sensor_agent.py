@@ -29,6 +29,7 @@ from scipy.optimize import fsolve
 
 from scenario_logger import ScenarioLogger
 import transfuser_utils as t_u
+from chrono_suspension_bridge import ChronoSuspensionBridge
 
 import pathlib
 import jsonpickle
@@ -74,6 +75,8 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
     self.step = -1
     self.initialized = False
     self.device = torch.device('cuda:0')
+    self.chrono_bridge = ChronoSuspensionBridge(route_index=route_index)
+    self.chrono_ego_vehicle = None
 
     # Load the config saved during training
     with open(os.path.join(self.config_path, 'config.json'), 'rt', encoding='utf-8') as f:
@@ -247,6 +250,15 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
       print(e, flush=True)
       self.lat_ref, self.lon_ref = 0.0, 0.0
 
+    if self.chrono_bridge.enabled:
+      try:
+        from srunner.scenariomanager.carla_data_provider import CarlaDataProvider  # pylint: disable=locally-disabled, import-outside-toplevel
+        self.chrono_ego_vehicle = CarlaDataProvider.get_hero_actor()
+      except Exception as e:  # pylint: disable=locally-disabled, broad-except
+        print(f'[tfpp_chrono] failed to get hero actor for logging: {e}', flush=True)
+        self.chrono_ego_vehicle = None
+      self.chrono_bridge.enable_chrono_if_needed(self.chrono_ego_vehicle)
+
     # During setup() not everything is available yet, so this _init is a second setup in run_step()
     if self.save_path is not None:
       # Privileged map access for logging and visualizations. Turned off during normal evaluation.
@@ -261,6 +273,7 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
       self._waypoint_planner.set_route(self.dense_route, True)
 
       vehicle = CarlaDataProvider.get_hero_actor()
+      self.chrono_ego_vehicle = vehicle
       self.lon_logger.ego_vehicle = vehicle
       self.lon_logger.world = vehicle.get_world()
 
@@ -420,6 +433,7 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
       tick_data = self.tick(input_data)
       if self.config.backbone not in ('aim'):
         self.lidar_last = deepcopy(tick_data['lidar'])
+      self.chrono_bridge.apply_suspension_if_needed(self.chrono_ego_vehicle)
       return control
 
     # Need to run this every step for GPS filtering
@@ -458,6 +472,7 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
         self.lidar_last = deepcopy(tick_data['lidar'])
         tmp_control = carla.VehicleControl(0.0, 0.0, 1.0)
         self.control = tmp_control
+        self.chrono_bridge.apply_suspension_if_needed(self.chrono_ego_vehicle)
 
         return tmp_control
 
@@ -575,6 +590,7 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
       self.pred_wp = torch.stack(pred_wps, dim=0).mean(dim=0)
 
     # calculate target speed scalar from model predictions
+    pred_target_speed_scalar = None
     if self.config.use_controller_input_prediction:
       pred_target_speed_ensemble = torch.stack(pred_target_speeds,
                                                dim=0).mean(dim=0)  # average across ensemble models' prediction
@@ -676,6 +692,31 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
       brake = True
 
     control = carla.VehicleControl(steer=float(steer), throttle=float(throttle), brake=float(brake))
+    suspension_result = self.chrono_bridge.apply_suspension_if_needed(
+        self.chrono_ego_vehicle,
+        speed=gt_velocity.item(),
+        steer=steer,
+        brake=brake,
+        pred_target_speed_scalar=pred_target_speed_scalar,
+        pred_checkpoints=pred_checkpoints)
+    chrono_extra = {
+        'stop_after_meter': self.stop_after_meter,
+        'meters_travelled': getattr(self, 'meters_travelled', None),
+    }
+    chrono_extra.update(suspension_result)
+    self.chrono_bridge.log_tick(
+        step=self.step,
+        timestamp=timestamp,
+        speed=gt_velocity.item(),
+        route_command=tick_data.get('command'),
+        pred_target_speed_scalar=pred_target_speed_scalar,
+        pred_checkpoints=pred_checkpoints,
+        steer=steer,
+        throttle=throttle,
+        brake=brake,
+        control=control,
+        ego_vehicle=self.chrono_ego_vehicle,
+        extra=chrono_extra)
 
     if self.IS_BENCH2DRIVE:
       # TODO doesn't seem to work
@@ -813,6 +854,9 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
             ujson.dump(self.tp_attention_buffer, f, indent=4)
 
         del self.tp_attention_buffer
+
+    if hasattr(self, 'chrono_bridge'):
+      self.chrono_bridge.close()
 
     del self.nets
     del self.config
